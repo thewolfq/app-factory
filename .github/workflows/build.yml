@@ -1,0 +1,119 @@
+name: Unified Android Builder
+on:
+  push:
+    paths: ['projects/**']
+  workflow_dispatch:
+    inputs:
+      project: {description: 'slug', required: true}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 2}
+
+      - name: Detect project
+        id: p
+        run: |
+          set -e
+          if [ -n "${{ github.event.inputs.project }}" ]; then
+            SLUG="${{ github.event.inputs.project }}"
+          else
+            B="${{ github.event.before }}"
+            if [ "$B" = "0000000000000000000000000000000000000000" ]; then
+              C=$(git show --pretty="" --name-only HEAD)
+            else
+              C=$(git diff --name-only "$B" "${{ github.sha }}" || git show --pretty="" --name-only HEAD)
+            fi
+            SLUG=$(echo "$C" | grep '^projects/' | cut -d/ -f2 | sort -u | head -1)
+          fi
+          [ -z "$SLUG" ] && echo "No project detected" && exit 1
+          echo "slug=$SLUG" >> $GITHUB_OUTPUT
+          echo "ver=$(jq -r .version projects/$SLUG/build.json)" >> $GITHUB_OUTPUT
+          echo "jdk=$(jq -r '.jdk // "17"' projects/$SLUG/build.json)" >> $GITHUB_OUTPUT
+
+      - name: Extract
+        run: |
+          set -e
+          mkdir -p work
+          unzip -q -o "projects/${{ steps.p.outputs.slug }}/source.zip" -d work/
+          ROOT=$(find work -name "settings.gradle" -o -name "settings.gradle.kts" \
+                 | awk '{print length, $0}' | sort -n | head -1 | cut -d' ' -f2- | xargs dirname)
+          [ -z "$ROOT" ] && echo "No Gradle project found" && exit 1
+          echo "ROOT=$ROOT" >> $GITHUB_ENV
+          rm -f "$ROOT/local.properties"
+
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '${{ steps.p.outputs.jdk }}'}
+
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.13', cache-read-only: false}
+
+      - name: Ensure SDK platform
+        run: |
+          CS=$(grep -rhoE 'compileSdk[[:space:]]*=?[[:space:]]*[0-9]+' "$ROOT" | grep -oE '[0-9]+' | sort -n | tail -1)
+          CS=${CS:-35}
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-$CS" >/dev/null
+
+      - name: Build
+        id: build
+        run: |
+          cd "$ROOT"
+          export GRADLE_OPTS="-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx4g"
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew; CMD=./gradlew
+          else
+            CMD=gradle
+          fi
+          set +e
+          $CMD assembleRelease --no-daemon --stacktrace > /tmp/build.log 2>&1
+          if [ $? -ne 0 ]; then
+            echo "RELEASE_FAILED" >> $GITHUB_ENV
+            cp /tmp/build.log /tmp/release-fail.log
+            $CMD assembleDebug --no-daemon --stacktrace > /tmp/build.log 2>&1 || { echo "FAILED=1" >> $GITHUB_ENV; exit 0; }
+          fi
+          APK=$(find . -name "*.apk" -path "*outputs*" | head -1)
+          echo "APK=$ROOT/$APK" >> $GITHUB_ENV
+
+      - name: Sign & Align
+        if: env.FAILED != '1'
+        run: |
+          set -e
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > /tmp/factory.p12
+          BT=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)
+          OUT="${{ steps.p.outputs.slug }}-v${{ steps.p.outputs.ver }}.apk"
+          "$ANDROID_HOME/build-tools/$BT/zipalign" -p -f 4 "$APK" /tmp/aligned.apk
+          "$ANDROID_HOME/build-tools/$BT/apksigner" sign \
+            --ks /tmp/factory.p12 --ks-type PKCS12 \
+            --ks-pass pass:"${{ secrets.KEYSTORE_PASSWORD }}" \
+            --ks-key-alias "${{ secrets.KEY_ALIAS }}" \
+            --key-pass pass:"${{ secrets.KEY_PASSWORD }}" \
+            --out "$OUT" /tmp/aligned.apk
+          "$ANDROID_HOME/build-tools/$BT/apksigner" verify --verbose "$OUT"
+          echo "OUT=$OUT" >> $GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        if: env.FAILED != '1'
+        with:
+          name: ${{ steps.p.outputs.slug }}-v${{ steps.p.outputs.ver }}
+          path: ${{ env.OUT }}
+          retention-days: 7
+          compression-level: 0
+
+      - name: Error report
+        if: always()
+        run: |
+          mkdir -p report
+          cp /tmp/build.log report/build.log 2>/dev/null || true
+          cp /tmp/release-fail.log report/release-fail.log 2>/dev/null || true
+          echo "failed=${FAILED:-0}" > report/status.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: logs-${{ steps.p.outputs.slug }}
+          path: report/
+          retention-days: 7
